@@ -15,9 +15,14 @@ This repo contains a synthetic monorepo designed to approximate the target count
 
 Each Python file is trivial (e.g., `x = 42`). There are no cross-package imports or explicit dependencies -- every target is independent.
 
-The git history has exactly two commits:
-1. `init` -- the full 50K-target repo
-2. `change` -- a single-line modification to `pkg1/file1.py` (`x = 1` -> `x = 999`)
+The relevant git history:
+
+| Commit | Description |
+|--------|-------------|
+| `7722688` (`init`) | The full 50K-target repo |
+| `30d89aa` (`change`) | A single-line modification to `pkg1/file1.py` (`x = 1` -> `x = 999`) |
+
+The reproduction commands below use `--changed-since=7722688` to compare against the `init` commit directly.
 
 ## Reproducing the Issue
 
@@ -36,7 +41,7 @@ cd pants-changed-dependents-perf-repro
 #### 1. Baseline: `--changed-since` without `--changed-dependents` (fast)
 
 ```bash
-time pants --no-pantsd --changed-since=HEAD~1 list
+time pants --no-pantsd --changed-since=7722688 list
 ```
 
 This should complete in under a minute. It only needs to identify the owner(s) of the changed file(s).
@@ -44,7 +49,7 @@ This should complete in under a minute. It only needs to identify the owner(s) o
 #### 2. With `--changed-dependents=transitive` (slow)
 
 ```bash
-time pants --no-pantsd --changed-since=HEAD~1 --changed-dependents=transitive list
+time pants --no-pantsd --changed-since=7722688 --changed-dependents=transitive list
 ```
 
 This will take significantly longer. On our 8-CPU arm64 machine with 53K real-world targets, this operation takes **~2m40s**. With this synthetic 50K-target repo, your times will vary by hardware but the relative slowdown should be clearly visible.
@@ -52,7 +57,7 @@ This will take significantly longer. On our 8-CPU arm64 machine with 53K real-wo
 #### 3. With `--changed-dependents=direct` (equally slow)
 
 ```bash
-time pants --no-pantsd --changed-since=HEAD~1 --changed-dependents=direct list
+time pants --no-pantsd --changed-since=7722688 --changed-dependents=direct list
 ```
 
 Even `direct` (not `transitive`) triggers the same slow path, because the full reverse dependency graph is still built.
@@ -69,7 +74,7 @@ These experiments can help further characterize the issue:
 
 ```bash
 # Filter type doesn't matter -- same slow path
-time pants --no-pantsd --changed-since=HEAD~1 --changed-dependents=transitive \
+time pants --no-pantsd --changed-since=7722688 --changed-dependents=transitive \
   filter --filter-target-type=+python_test
 
 # dependents goal on a single file -- also triggers full graph build
@@ -82,8 +87,8 @@ time pants --no-pantsd dependencies pkg1/file1.py
 time pants --no-pantsd list ::
 
 # pantsd (warm daemon) does not meaningfully help
-pants --changed-since=HEAD~1 --changed-dependents=transitive list  # first run, cold
-pants --changed-since=HEAD~1 --changed-dependents=transitive list  # second run, warm
+pants --changed-since=7722688 --changed-dependents=transitive list  # first run, cold
+pants --changed-since=7722688 --changed-dependents=transitive list  # second run, warm
 ```
 
 ## Observed Behavior (from our production monorepo)
