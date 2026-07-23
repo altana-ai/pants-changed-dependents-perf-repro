@@ -201,9 +201,9 @@ def _defaults(types: str, resolves: list[str]) -> str:
     )
 
 
-def write_pants_toml(root: Path, pants_version: str) -> None:
-    resolve_lines = "\n".join(f'{r.name} = "locks/{r.name}.lock"' for r in RESOLVES)
-    ic_lines = "\n".join(f"{r.name} = {r.ics}" for r in RESOLVES if r.name != DEF)
+def write_pants_toml(root: Path, pants_version: str, resolves: list[Resolve]) -> None:
+    resolve_lines = "\n".join(f'{r.name} = "locks/{r.name}.lock"' for r in resolves)
+    ic_lines = "\n".join(f"{r.name} = {r.ics}" for r in resolves if r.name != DEF)
     _w(
         root / "pants.toml",
         f"""\
@@ -240,7 +240,7 @@ root_patterns = ["/"]
     _w(root / "locks" / ".gitkeep", "")
 
 
-def write_thirdparty(root: Path, n_reqs: int) -> None:
+def write_thirdparty(root: Path, n_reqs: int, single_resolve: bool = False) -> None:
     """Like the real repo: a minority of 3rdparty reqs are shared across the big
     resolves (``resolve=parametrize(...)``, e.g. aiohttp/ddtrace), while most are
     single-resolve. Reqs are leaf nodes — imported, never depended-upon."""
@@ -252,11 +252,12 @@ def write_thirdparty(root: Path, n_reqs: int) -> None:
         "",
     ]
     for i in range(n_reqs):
-        field_ = (
-            f"resolve=parametrize({parametrize})"
-            if i < n_shared
-            else f'resolve="{THIRDPARTY_RESOLVES[i % len(THIRDPARTY_RESOLVES)]}"'
-        )
+        if single_resolve:
+            field_ = f'resolve="{DEF}"'
+        elif i < n_shared:
+            field_ = f"resolve=parametrize({parametrize})"
+        else:
+            field_ = f'resolve="{THIRDPARTY_RESOLVES[i % len(THIRDPARTY_RESOLVES)]}"'
         lines.append(
             f'python_requirement(\n    name="req{i}",\n    requirements=["req{i}==1.0.0"],\n'
             f'    modules=["req{i}"],\n    {field_},\n)'
@@ -340,36 +341,37 @@ def write_pkg(
     stats.packages += 1
 
 
-def write_assets(root: Path, stats: Stats, n_clients: int, files_per: int) -> None:
+def write_assets(root: Path, stats: Stats, n_clients: int, files_per: int, client_resolves: tuple[str, ...]) -> None:
     """'Generated client' area: many `file` targets and a little parametrized
     python client code, mirroring generated/ in the real repo."""
     for c in range(n_clients):
         d = root / "generated" / f"client{c}"
         _w(
             d / "BUILD.pants",
-            _defaults("python_sources", list((N, DV)))
+            _defaults("python_sources", list(client_resolves))
             + 'python_sources(sources=["*.py"])\nfiles(name="web_files", sources=["web/**/*"])\n',
         )
         for m in range(3):
             _w(d / f"client_mod{m}.py", f"CLIENT_{c}_{m} = {m}\n")
-            stats.client_py_instances += 2
+            stats.client_py_instances += len(client_resolves)
         for f in range(files_per):
             _w(d / "web" / f"asset{f}.txt", f"asset {c}:{f}\n")
             stats.asset_files += 1
 
 
-def write_apps(root: Path, n_pkgs_by_resolve: dict[str, int]) -> None:
+def write_apps(root: Path, n_pkgs_by_resolve: dict[str, int], resolve_override: str | None = None) -> None:
     """A pex_binary + docker_image root per big resolve, anchoring a large
     transitive closure (mirrors the ~64 pex / ~94 docker targets)."""
     for r in RESOLVES[:4]:
         short = _short(r.name)
+        rn = resolve_override or r.name
         d = root / short / "app"
         _w(
             d / "BUILD.pants",
-            _defaults("python_sources", [r.name])
+            _defaults("python_sources", [rn])
             + "python_sources()\n"
-            + f'pex_binary(name="bin", entry_point="main.py", resolve="{r.name}", '
-            + f"interpreter_constraints={r.ics})\n"
+            + f'pex_binary(name="bin", entry_point="main.py", resolve="{rn}", '
+            + f"interpreter_constraints={IC[rn]})\n"
             + 'docker_image(name="img", instructions=["FROM python:3.12-slim", "COPY . /app"])\n',
         )
         spread = min(20, n_pkgs_by_resolve.get(r.name, 1))
@@ -401,7 +403,16 @@ def init_git(root: Path) -> None:
 @click.option("--assets/--no-assets", default=True, help="Generate the `file`/`resource` asset mass.")
 @click.option("--git/--no-git", "do_git", default=True, help="git init + initial commit.")
 @click.option("--force", is_flag=True, help="Overwrite --out if it exists.")
-def main(out: Path, pants_version: str, scale: float, seed: int, assets: bool, do_git: bool, force: bool) -> None:
+@click.option(
+    "--single-resolve",
+    is_flag=True,
+    help="CONTROL repo: collapse everything to one resolve, keeping the same "
+    "package/file/edge structure. Use it against the default (multi-resolve) "
+    "output to measure whether resolves cost more than their target-count effect.",
+)
+def main(
+    out: Path, pants_version: str, scale: float, seed: int, assets: bool, do_git: bool, force: bool, single_resolve: bool
+) -> None:
     rng = random.Random(seed)
     if out.exists():
         if not force:
@@ -412,37 +423,57 @@ def main(out: Path, pants_version: str, scale: float, seed: int, assets: bool, d
 
     stats = Stats()
     n_reqs = max(4, round(THIRDPARTY_REQS * scale))
-    write_pants_toml(out, pants_version)
-    write_thirdparty(out, n_reqs)
+    active_resolves = [r for r in RESOLVES if r.name == DEF] if single_resolve else RESOLVES
+    client_resolves = (DEF,) if single_resolve else (N, DV)
+    write_pants_toml(out, pants_version, active_resolves)
+    write_thirdparty(out, n_reqs, single_resolve)
 
-    # 1. Cross-pollinated shared tier: for each group, a core hub (mega-fan-in)
-    #    plus many packages, all parametrized across the group's combo.
-    groups = [Group(i, combo, max(1, round(n * scale))) for i, (combo, n) in enumerate(SHARED_GROUPS)]
+    # Size single-resolve trees from the *multi-resolve* shared contribution in
+    # BOTH modes, so the package/file structure is identical across modes and
+    # only the resolve labelling differs (a clean control for the experiment).
+    shared_contrib_M: dict[str, int] = {r.name: 0 for r in RESOLVES}
+    for combo, n in SHARED_GROUPS:
+        n_s = max(1, round(n * scale))
+        for rn in combo:
+            shared_contrib_M[rn] += n_s + HUB_FILES_PER_GROUP
+
+    # 1. Shared tier: a core hub (mega-fan-in) plus many packages per group.
+    #    Multi mode parametrizes each group across its combo; single mode puts
+    #    the same files in python-default (so instances = the multi base count).
+    groups = [
+        Group(i, (DEF,) if single_resolve else combo, max(1, round(n * scale)))
+        for i, (combo, n) in enumerate(SHARED_GROUPS)
+    ]
+    all_hubs: list[tuple[int, int]] = []
     hubs_by_resolve: dict[str, list[tuple[int, int]]] = {r.name: [] for r in RESOLVES}
     for g in groups:
         write_hub_core(out, g, stats)
         own_hub = [(g.gid, HUB_FILES_PER_GROUP)]
-        n_pkgs = max(1, math.ceil(g.n_files / FILES_PER_PKG))
-        for p in range(n_pkgs):
+        for p in range(max(1, math.ceil(g.n_files / FILES_PER_PKG))):
             write_pkg(out, f"shared/grp{g.gid}", list(g.resolves), p, own_hub, n_reqs, rng, stats, shared=True)
-        for r in g.resolves:
-            hubs_by_resolve[r].append((g.gid, HUB_FILES_PER_GROUP))
+        all_hubs.append((g.gid, HUB_FILES_PER_GROUP))
+        for rn in g.resolves:
+            hubs_by_resolve[rn].append((g.gid, HUB_FILES_PER_GROUP))
 
-    # 2. Single-resolve trees, sized to top each resolve up to its real total.
-    shared_contrib = dict(stats.per_resolve)
+    # 2. Single-resolve trees (identical file counts in both modes).
     n_pkgs_by_resolve: dict[str, int] = {}
     for r in RESOLVES:
         target = max(1, round(REAL_PARAM[r.name] * scale))
-        remaining = max(round(MIN_SINGLE_INSTANCES * scale), target - shared_contrib.get(r.name, 0))
-        n_pkgs = math.ceil(remaining / FILES_PER_PKG)
-        n_pkgs_by_resolve[r.name] = max(n_pkgs, 20 if r.name in THIRDPARTY_RESOLVES else 0)
-        for p in range(n_pkgs_by_resolve[r.name]):
-            write_pkg(out, _short(r.name), [r.name], p, hubs_by_resolve[r.name], n_reqs, rng, stats, shared=False)
+        remaining = max(round(MIN_SINGLE_INSTANCES * scale), target - shared_contrib_M[r.name])
+        n_pkgs = max(math.ceil(remaining / FILES_PER_PKG), 20 if r.name in THIRDPARTY_RESOLVES else 0)
+        n_pkgs_by_resolve[r.name] = n_pkgs
+        tree_resolve = DEF if single_resolve else r.name
+        tree_hubs = all_hubs if single_resolve else hubs_by_resolve[r.name]
+        for p in range(n_pkgs):
+            write_pkg(out, _short(r.name), [tree_resolve], p, tree_hubs, n_reqs, rng, stats, shared=False)
 
     # 3. Unparametrized leaf mass (asset `file`/`resource`) and app roots.
     if assets:
-        write_assets(out, stats, n_clients=max(1, round(ASSET_CLIENTS * scale)), files_per=ASSET_FILES_PER_CLIENT)
-    write_apps(out, n_pkgs_by_resolve)
+        write_assets(
+            out, stats, n_clients=max(1, round(ASSET_CLIENTS * scale)),
+            files_per=ASSET_FILES_PER_CLIENT, client_resolves=client_resolves,
+        )
+    write_apps(out, n_pkgs_by_resolve, resolve_override=DEF if single_resolve else None)
 
     if do_git:
         init_git(out)

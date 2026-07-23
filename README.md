@@ -84,19 +84,54 @@ line in a high-fan-in shared hub module:
 
 | Command | Wall time | Notes |
 |---|---|---|
-| `--changed-since=HEAD` (no dependents) | **~15 s** | only identifies changed-file owners |
-| `--changed-since=HEAD --changed-dependents=transitive list` | **~85 s** | full reverse graph built |
-| `--changed-since=HEAD --changed-dependents=direct list` | **~86 s** | `direct` is **just as slow** — the full reverse graph is built regardless |
+| `--changed-since=HEAD` (no dependents) | **~19 s** | only identifies changed-file owners |
+| `--changed-since=HEAD --changed-dependents=transitive list` | **~89 s** | full reverse graph built |
+| `--changed-since=HEAD --changed-dependents=direct list` | **~87 s** | `direct` is **just as slow** — the full reverse graph is built regardless |
 
-A **~5.6× slowdown**, and `direct` costs the same as `transitive` — the exact
+A **~4.7× slowdown**, and `direct` costs the same as `transitive` — the exact
 pathology from the original repro, now reproduced with realistic resolves,
-cross-pollination and edges. (For comparison, the real repo shows ~37 s → ~2m40s,
-a 4.3× slowdown; this facsimile's relative slowdown is, if anything, slightly
-more pronounced.)
+cross-pollination and edges. (For comparison, the real repo shows ~37 s → ~2m40s.)
 
 The `--no-pantsd` flag is optional but makes runs reproducible; a warm `pantsd`
 does not meaningfully change the `--changed-dependents` cost (the reverse-graph
 build is not cached across file changes).
+
+## Is multiple resolves *orders of magnitude* worse than a single resolve? No.
+
+A natural worry: does having many resolves (with cross-pollination) make
+`--changed-dependents` dramatically worse than the same codebase in one resolve,
+in a way the original single-resolve repro would miss? Measured answer: **no — it
+is ~1.3× worse, and that entire difference is just target count.**
+
+`generate.py --single-resolve` emits a **control** repo: the *same* package /
+file / edge structure collapsed into one resolve (no parametrization). Comparing
+it head-to-head with the default multi-resolve output (same machine, Pants
+`2.33.0a0`, `--no-pantsd`, one-line change to a shared hub):
+
+| Repo | Resolves | Targets | `--changed-dependents` (transitive) | Time / target |
+|---|---|---|---|---|
+| `--single-resolve` | **1** | 52,309 | 69.2 s | **1.32 ms** |
+| default @ `--scale 0.5` | 8 | 33,396 | 46.6 s | 1.40 ms |
+| default (multi) | **8** | 66,847 | 89.3 s | **1.34 ms** |
+
+- **Per-target cost is the same for 1 resolve and 8** (1.32 vs 1.34 ms — noise).
+  The reverse-graph build is dominated by **node (target) count**, not by the
+  number of resolves.
+- **It's linear in target count.** Doubling the 8-resolve repo (33k → 67k)
+  doubled the time (1.92×). No super-linear blow-up.
+- **Resolves add cost only by inflating the target count.** Parametrizing a file
+  into N resolves creates N copies; for a production-shaped repo that inflation is
+  **1.28×** (66,847 vs 52,309 for the same codebase), and the time tracked it
+  exactly (**1.29×**). A file lives in at most ~4 resolves, so even a pathological
+  "everything ×4" repo stays ≤4× — the **same order of magnitude**.
+- The multi-resolve repo even has **1.6× more dependency edges** (parametrized hub
+  imports duplicate edges per variant), yet per-target cost barely moved —
+  reinforcing that **node count**, not resolves or edges, is the bottleneck.
+
+**Implication for a fix:** cutting the `O(total targets)` reverse-graph build
+fixes the single- and multi-resolve cases equally; resolves are not a separate
+super-linear axis. The value of this facsimile is a realistic *absolute-scale*
+acceptance test plus this proof.
 
 ## The acceptance test
 
@@ -136,14 +171,18 @@ defaults (resolve set, sizes, cross-pollination combos, fan-in) live as constant
 at the top of the file.
 
 ```bash
-uv run generate.py --out small --scale 0.1      # ~6.6k targets, fast iteration
-uv run generate.py --out big-repo --scale 1.0   # ~66k targets (default)
-uv run generate.py --out big-repo --no-assets   # drop the file/resource mass
+uv run generate.py --out small --scale 0.1        # ~6.6k targets, fast iteration
+uv run generate.py --out big-repo --scale 1.0     # ~66k targets (default)
+uv run generate.py --out big-repo --no-assets     # drop the file/resource mass
 uv run generate.py --out big-repo --pants-version 2.33.0a0
+uv run generate.py --out control --single-resolve # 1-resolve control, same structure
 ```
 
 `--scale` shrinks/grows the whole repo proportionally while preserving the
 multiplicity distribution, per-resolve proportions and edge density.
+`--single-resolve` collapses everything into `python-default` with the same
+package/file/edge structure — the control used in "Is multiple resolves *orders
+of magnitude* worse?" above.
 
 ## Notes / troubleshooting
 
