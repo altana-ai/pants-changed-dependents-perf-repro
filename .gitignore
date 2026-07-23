@@ -1,1 +1,6 @@
-/.pants.*
+# Generated repos (materialize with: uv run generate.py --out big-repo)
+/big-repo/
+/small/
+/gen-*/
+.pants.*
+__pycache__/
